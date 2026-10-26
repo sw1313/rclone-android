@@ -73,7 +73,7 @@ object RootMountManager {
             EventHub.emit(mapOf("type" to "mount", "id" to id, "mounted" to true, "localPath" to localPath))
             return mapOf("ok" to true, "id" to id, "localPath" to localPath, "fusePoint" to fusePoint)
         }
-        unmountInternal(id, localPath, fusePoint, relative, quiet = true)
+        unmountInternal(id, localPath, quiet = true)
         val script = File(paths.scriptsDir, "mount-$id.sh")
         script.writeText(buildMountScript(paths, id, remoteSpec, localPath, fusePoint, relative, flags, extra))
         script.setExecutable(true, false)
@@ -109,21 +109,18 @@ object RootMountManager {
     fun unmount(id: String): Map<String, Any?> {
         if (BootHook.isInstalled()) {
             ModuleRuntime.command("unmount $id")
-            synchronized(mounted) { mounted.remove(id) }
-            persistMounted()
             syncFromSystem()
+            check(!isMounted(id)) { "卸载失败：仍有残留挂载，请查看看门狗日志" }
             EventHub.emit(mapOf("type" to "mount", "id" to id, "mounted" to false))
             EventHub.log("info", "已卸载 $id")
             MountNotifier.refresh(RcloneApp.instance)
             return mapOf("ok" to true, "id" to id)
         }
-        val record = synchronized(mounted) { mounted[id] }
-        unmountInternal(id, record?.localPath, record?.fusePoint ?: "/mnt/rclone/$id", record?.relative)
-        synchronized(mounted) { mounted.remove(id) }
-        persistMounted()
         syncFromSystem()
-        synchronized(mounted) { mounted.remove(id) }
-        persistMounted()
+        val record = synchronized(mounted) { mounted[id] }
+        unmountInternal(id, record?.localPath)
+        syncFromSystem()
+        check(!isMounted(id)) { "卸载失败：仍有残留挂载" }
         EventHub.emit(mapOf("type" to "mount", "id" to id, "mounted" to false))
         EventHub.log("info", "已卸载 $id")
         MountNotifier.refresh(RcloneApp.instance)
@@ -133,9 +130,8 @@ object RootMountManager {
     fun unmountAll() {
         if (BootHook.isInstalled()) {
             ModuleRuntime.command("unmount_all")
-            synchronized(mounted) { mounted.clear() }
-            persistMounted()
             syncFromSystem()
+            check(listIds().isEmpty()) { "卸载失败：仍有残留挂载，请查看看门狗日志" }
             EventHub.log("info", "已全部卸载")
             MountNotifier.refresh(RcloneApp.instance)
             return
@@ -145,6 +141,7 @@ object RootMountManager {
         ids.forEach { runCatching { unmount(it) } }
         leftoverCleanup()
         syncFromSystem()
+        check(listIds().isEmpty()) { "卸载失败：仍有残留挂载" }
         MountNotifier.refresh(RcloneApp.instance)
     }
 
@@ -224,8 +221,6 @@ object RootMountManager {
     private fun unmountInternal(
         id: String,
         localPath: String?,
-        fusePoint: String,
-        relative: String?,
         quiet: Boolean = false,
     ) {
         if (!RootShell.isAvailable() && !quiet) {
@@ -233,16 +228,19 @@ object RootMountManager {
         }
         if (!RootShell.isAvailable()) return
         val paths = AppPaths(RcloneApp.instance)
+        val common = File(paths.scriptsDir, "mount-common.sh")
+        RcloneApp.instance.assets.open("magisk-module/common.sh").bufferedReader().use {
+            common.writeText(it.readText().replace("\r\n", "\n"))
+        }
         val script = File(paths.scriptsDir, "unmount-$id.sh")
-        val rel = relative ?: localPath?.let { toEmulatedRelative(it) }
-        script.writeText(buildUnmountScript(paths, id, localPath, fusePoint, rel))
+        script.writeText(buildUnmountScript(paths, id, localPath))
         script.setExecutable(true, false)
         val quoted = RootShell.shQuote(script.absolutePath)
         val result = RootShell.exec(
             "if command -v timeout >/dev/null 2>&1; then timeout 8 sh $quoted; else sh $quoted; fi",
         )
         if (!quiet && !result.isSuccess) {
-            EventHub.log("warn", "卸载 $id: ${(result.out + result.err).joinToString(" ")}")
+            throw IllegalStateException("卸载 $id 失败: ${(result.out + result.err).joinToString(" ")}")
         }
     }
 
@@ -349,34 +347,12 @@ object RootMountManager {
         paths: AppPaths,
         id: String,
         localPath: String?,
-        fusePoint: String,
-        relative: String?,
     ): String {
         val q = RootShell::shQuote
         return """
             #!/system/bin/sh
-            export PATH=/data/local/tmp/rclone-android:${q(paths.nativeLibDir.absolutePath)}:/system/bin:/system/xbin:${'$'}PATH
-            lazy() { umount -l "${'$'}1" 2>/dev/null || true; }
-            PIDF=${q("/mnt/rclone/$id.pid")}
-            if [ -f "${'$'}PIDF" ]; then
-              kill -9 ${'$'}(cat "${'$'}PIDF") 2>/dev/null || true
-              rm -f "${'$'}PIDF"
-            fi
-            pkill -9 -f ${q("/mnt/rclone/$id")} 2>/dev/null || true
-            ${if (relative != null) """
-            REL=${q(relative)}
-            for view in write read default; do
-              lazy "/mnt/runtime/${'$'}view/emulated/0/${'$'}REL"
-            done
-            """.trimIndent() else ""}
-            ${if (!localPath.isNullOrBlank()) "lazy ${q(localPath)}" else ""}
-            lazy ${q(fusePoint)}
-            grep -F ${q("/mnt/rclone/$id")} /proc/mounts 2>/dev/null | while read -r _ mp _; do
-              [ -n "${'$'}mp" ] && lazy "${'$'}mp"
-            done
-            grep -F ${q(" $fusePoint ")} /proc/mounts 2>/dev/null | while read -r _ mp _; do
-              [ -n "${'$'}mp" ] && lazy "${'$'}mp"
-            done
+            . ${q(File(paths.scriptsDir, "mount-common.sh").absolutePath)}
+            unmount_profile ${q(id)} ${q(localPath.orEmpty())} || exit 1
             echo unmounted $id
         """.trimIndent()
     }
@@ -465,7 +441,7 @@ object RootMountManager {
             if (!rclone) continue
             for ((id, profile) in profiles) {
                 val local = profile.optString("localPath").trim().trimEnd('/')
-                if (local.isNotEmpty() && (mountPoint == local || mountPoint.endsWith("/$local"))) {
+                if (local.isNotEmpty() && mountPoint in emulatedMountPoints(local)) {
                     ids += id
                 }
             }
@@ -475,11 +451,26 @@ object RootMountManager {
 
     private fun readProcMounts(): String {
         if (RootShell.isAvailable()) {
-            val result = RootShell.exec("cat /proc/mounts", log = false)
+            val result = RootShell.exec("cat /proc/1/mountinfo", log = false)
             val out = result.out.joinToString("\n")
-            if (out.isNotBlank()) return out
+            if (out.isNotBlank()) return MountTable.visibleMounts(out)
         }
-        return runCatching { File("/proc/mounts").readText() }.getOrDefault("")
+        return runCatching { MountTable.visibleMounts(File("/proc/self/mountinfo").readText()) }
+            .getOrDefault("")
+    }
+
+    private fun emulatedMountPoints(localPath: String): Set<String> {
+        val relative = toEmulatedRelative(localPath) ?: return setOf(localPath)
+        return setOf(
+            localPath,
+            "/storage/emulated/0/$relative",
+            "/mnt/user/0/emulated/0/$relative",
+            "/mnt/androidwritable/0/emulated/0/$relative",
+            "/mnt/installer/0/emulated/0/$relative",
+            "/mnt/runtime/write/emulated/0/$relative",
+            "/mnt/runtime/read/emulated/0/$relative",
+            "/mnt/runtime/default/emulated/0/$relative",
+        )
     }
 
     private fun loadProfiles(): Map<String, JSONObject> {

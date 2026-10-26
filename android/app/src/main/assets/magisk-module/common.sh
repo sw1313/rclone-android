@@ -437,20 +437,127 @@ EOF
   printf '%s|1' "$active"
 }
 
-is_fuse_mounted() {
-  id=$1
-  in_init_ns grep -Eq "[[:space:]]$FUSE_ROOT/$id([[:space:]]|$)" /proc/mounts 2>/dev/null
+# vold can mount a fresh emulated-storage filesystem over old rclone binds.
+# Those hidden entries cannot be reached by umount(path), and are not live
+# mounts at that path. Follow mount parent IDs instead of trusting mounts text.
+visible_mountinfo() {
+  in_init_ns cat /proc/self/mountinfo 2>/dev/null | awk '
+    function visible(i, p, j) {
+      if (i in checked) return checked[i]
+      p=parent[i]
+      if (p in row && !visible(p)) return checked[i]=0
+      for (j in row) {
+        if (j == i || parent[j] != p) continue
+        if (index(path[i], path[j] "/") == 1 ||
+            (path[i] == path[j] && order[j] > order[i])) return checked[i]=0
+      }
+      return checked[i]=1
+    }
+    { row[$1]=$0; parent[$1]=$2; path[$1]=$5; order[$1]=NR; ids[NR]=$1 }
+    END {
+      for (n=1; n<=NR; n++) {
+        i=ids[n]
+        if (!visible(i)) continue
+        covered=0
+        for (j in row) if (parent[j] == i && path[j] == path[i]) covered=1
+        if (!covered) print row[i]
+      }
+    }
+  '
 }
 
+is_fuse_mounted() {
+  id=$1
+  visible_mountinfo | awk -v p="$FUSE_ROOT/$id" '$5 == p { found=1 } END { exit !found }'
+}
+
+# Find a profile's FUSE filesystem even after its original mount was detached.
+# mountinfo's device number also identifies propagated binds on newer Androids.
+# Print escaped paths so spaces survive the shell read loop.
+profile_mountpoints() (
+  id=$1
+  local_path=${2:-$(kv "$EXPORT/profiles/$id.conf" local)}
+  rel=$(relative_emulated "$local_path")
+  visible_mountinfo | awk \
+    -v fuse="$FUSE_ROOT/$id" -v dest="${local_path%/}" -v rel="$rel" '
+    function decode(p) {
+      gsub(/\\040/, " ", p)
+      gsub(/\\011/, "\t", p)
+      return p
+    }
+    {
+      rclone = 0
+      for (j=7; j<=NF; j++) {
+        if ($j == "-") {
+          rclone = ($(j+1) == "fuse.rclone")
+          break
+        }
+      }
+      if (!rclone) next
+      n++
+      devices[n]=$3
+      paths[n]=$5
+      p=decode($5)
+      match_path=(p == fuse || (dest != "" && p == dest))
+      if (rel != "") {
+        match_path=match_path || p == "/storage/emulated/0/" rel ||
+          p == "/mnt/user/0/emulated/0/" rel ||
+          p == "/mnt/androidwritable/0/emulated/0/" rel ||
+          p == "/mnt/installer/0/emulated/0/" rel ||
+          p == "/mnt/runtime/write/emulated/0/" rel ||
+          p == "/mnt/runtime/read/emulated/0/" rel ||
+          p == "/mnt/runtime/default/emulated/0/" rel
+      }
+      if (match_path) selected[$3]=1
+    }
+    END {
+      for (i=n; i>0; i--) if (selected[devices[i]]) print paths[i]
+    }
+  '
+)
+
+is_profile_mounted() {
+  [ -n "$(profile_mountpoints "$1")" ]
+}
+
+# Shared by the module and the app's non-module unmount path.
+unmount_profile() (
+  id=$1
+  local_path=${2:-$(kv "$EXPORT/profiles/$id.conf" local)}
+  targets=$(profile_mountpoints "$id" "$local_path")
+  pidf=$FUSE_ROOT/$id.pid
+  if [ -f "$pidf" ]; then
+    kill -9 "$(cat "$pidf")" 2>/dev/null || true
+    rm -f "$pidf"
+  fi
+  pkill -9 -f "$FUSE_ROOT/$id([[:space:]]|$)" 2>/dev/null || true
+  printf '%s\n' "$targets" | while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    mp=$(printf '%b' "$mp")
+    in_init_ns umount -l "$mp" 2>/dev/null || true
+  done
+  if [ -n "$(profile_mountpoints "$id" "$local_path")" ]; then
+    return 1
+  fi
+)
+
 list_live_ids() {
-  in_init_ns awk -v p="$FUSE_ROOT/" '
-    $2 ~ ("^" p) {
-      id=$2
+  {
+  visible_mountinfo | awk -v p="$FUSE_ROOT/" '
+    index($5, p) == 1 {
+      id=$5
       sub("^" p, "", id)
       sub("/.*", "", id)
       if (id != "" && id != "bin") print id
     }
-  ' /proc/mounts 2>/dev/null | sort -u
+  '
+  for conf in "$EXPORT/profiles/"*.conf; do
+    [ -f "$conf" ] || continue
+    id=${conf##*/}
+    id=${id%.conf}
+    is_profile_mounted "$id" && echo "$id"
+  done
+  } | sort -u
 }
 
 in_list_file() {

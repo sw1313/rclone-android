@@ -61,26 +61,10 @@ uniq_file() {
 do_unmount() {
   id=$1
   quiet=${2:-}
-  fuse=$FUSE_ROOT/$id
-  local_path=$(kv "$EXPORT/profiles/$id.conf" local)
-  rel=$(relative_emulated "$local_path")
-  pidf=$FUSE_ROOT/$id.pid
-  if [ -f "$pidf" ]; then
-    kill -9 "$(cat "$pidf")" 2>/dev/null || true
-    rm -f "$pidf"
+  if ! unmount_profile "$id"; then
+    log "卸载失败 $id：仍有残留挂载"
+    return 1
   fi
-  pkill -9 -f "$FUSE_ROOT/$id" 2>/dev/null || true
-  lazy() { in_init_ns umount -l "$1" 2>/dev/null || true; }
-  if [ -n "$rel" ]; then
-    for view in write read default; do
-      lazy "/mnt/runtime/$view/emulated/0/$rel"
-    done
-  fi
-  [ -n "$local_path" ] && lazy "$local_path"
-  lazy "$fuse"
-  in_init_ns grep -F "$FUSE_ROOT/$id" /proc/mounts 2>/dev/null | while read -r _ mp _; do
-    [ -n "$mp" ] && lazy "$mp"
-  done
   [ "$quiet" = "quiet" ] || log "已卸载 $id"
   [ "$quiet" = "quiet" ] || notify_app
 }
@@ -244,9 +228,7 @@ process_cmds() {
         [ -n "$id" ] || continue
         del_list_file "$SKIP_UNMOUNT" "$id"
         add_list_file "$SKIP_MOUNT" "$id"
-        if is_fuse_mounted "$id"; then
-          do_unmount "$id"
-        fi
+        do_unmount "$id"
         ;;
       unmount_all)
         for mid in $(list_live_ids); do
@@ -469,7 +451,7 @@ apply_desired() {
       log "跳过自动卸载 $id（用户刚打开）"
       continue
     fi
-    if is_fuse_mounted "$id"; then
+    if is_profile_mounted "$id"; then
       do_unmount "$id"
     fi
   done
