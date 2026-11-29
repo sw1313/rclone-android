@@ -27,12 +27,15 @@ final wifiRulesProvider =
 final logsProvider = NotifierProvider<LogsNotifier, List<LogItem>>(LogsNotifier.new);
 
 final rcClientProvider = Provider<RcloneRcClient?>((ref) {
-  final status = ref.watch(nativeStatusProvider);
-  if (!status.rcdRunning || status.rcdPass.isEmpty) return null;
+  final (url, user, pass) = ref.watch(nativeStatusProvider.select(
+    (status) => (status.rcdUrl, status.rcdUser, status.rcdPass),
+  ));
+  if (pass.isEmpty) return null;
   return RcloneRcClient(
-    baseUrl: status.rcdUrl,
-    user: status.rcdUser,
-    pass: status.rcdPass,
+    baseUrl: url,
+    user: user,
+    pass: pass,
+    native: ref.read(nativeBridgeProvider),
   );
 });
 

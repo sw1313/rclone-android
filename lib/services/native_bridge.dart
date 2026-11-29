@@ -35,6 +35,15 @@ class NativeBridge {
     await _channel.invokeMethod('stopRcd');
   }
 
+  Future<T> withRcd<T>(Future<T> Function() operation) async {
+    await _channel.invokeMethod<void>('acquireRcd');
+    try {
+      return await operation();
+    } finally {
+      await _channel.invokeMethod<void>('releaseRcd');
+    }
+  }
+
   Future<bool> requestRoot() async {
     return await _channel.invokeMethod<bool>('requestRoot') ?? false;
   }

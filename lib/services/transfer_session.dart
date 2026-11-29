@@ -12,7 +12,7 @@ class TransferSession {
     required String title,
     required String name,
     required Future<T> Function(TransferReporter report) body,
-  }) async {
+  }) => native.withRcd(() async {
     await native.requestNotifications();
     final id = 't${++_seq}';
     await native.beginTransfer(id: id, title: title, text: name);
@@ -31,5 +31,5 @@ class TransferSession {
       await native.endTransfer(id: id, success: false, text: '失败：$name');
       rethrow;
     }
-  }
+  });
 }

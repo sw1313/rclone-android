@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/app_models.dart';
+import 'native_bridge.dart';
 
 class RcloneRcException implements Exception {
   RcloneRcException(this.message);
@@ -17,11 +18,13 @@ class RcloneRcClient {
     required this.baseUrl,
     required this.user,
     required this.pass,
+    required this.native,
   });
 
   final String baseUrl;
   final String user;
   final String pass;
+  final NativeBridge native;
 
   Map<String, String> get _headers => {
         'Authorization':
@@ -35,6 +38,12 @@ class RcloneRcClient {
   }
 
   Future<Map<String, dynamic>> call(
+    String method, [
+    Map<String, dynamic>? params,
+    Duration timeout = const Duration(seconds: 30),
+  ]) => native.withRcd(() => _call(method, params, timeout));
+
+  Future<Map<String, dynamic>> _call(
     String method, [
     Map<String, dynamic>? params,
     Duration timeout = const Duration(seconds: 30),
@@ -68,34 +77,39 @@ class RcloneRcClient {
     Map<String, dynamic> params, {
     void Function(int? percent, String text)? onProgress,
     void Function(int jobId)? onJob,
-  }) async {
-    final started = await call(method, {...params, '_async': true});
+  }) => native.withRcd(() async {
+    final started = await _call(method, {...params, '_async': true});
     final rawId = started['jobid'] ?? started['jobId'];
     if (rawId == null) return started;
     final jobId = rawId is num ? rawId.toInt() : int.tryParse(rawId.toString());
-    if (jobId != null) onJob?.call(jobId);
+    if (jobId == null) throw RcloneRcException('无效的任务编号');
     final group = 'job/$jobId';
-    for (var i = 0; i < 600; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      if (onProgress != null) {
-        try {
-          final progress = _progressFromStats(await call('core/stats', {'group': group}));
-          onProgress(progress.$1, progress.$2);
-        } catch (_) {}
-      }
-      final status = await call('job/status', {'jobid': jobId});
-      if (status['finished'] == true) {
-        if (status['success'] == false) {
-          throw RcloneRcException((status['error'] ?? '任务失败').toString());
+    try {
+      onJob?.call(jobId);
+      while (true) {
+        await Future<void>.delayed(const Duration(seconds: 1));
+        final status = await _call('job/status', {'jobid': jobId});
+        if (status['finished'] == true) {
+          if (status['success'] == false) {
+            throw RcloneRcException((status['error'] ?? '任务失败').toString());
+          }
+          final output = status['output'];
+          return output is Map<String, dynamic> ? output : status;
         }
-        final output = status['output'];
-        if (output is Map<String, dynamic>) return output;
-        if (output is Map) return output.cast<String, dynamic>();
-        return status;
+        if (onProgress != null) {
+          try {
+            final progress = _progressFromStats(await _call('core/stats', {'group': group}));
+            onProgress(progress.$1, progress.$2);
+          } catch (_) {}
+        }
       }
+    } catch (_) {
+      try {
+        await _call('job/stop', {'jobid': jobId}, const Duration(seconds: 3));
+      } catch (_) {}
+      rethrow;
     }
-    throw RcloneRcException('任务超时');
-  }
+  });
 
   (int?, String) _progressFromStats(Map<String, dynamic> stats) {
     final transferring = stats['transferring'];
@@ -183,7 +197,7 @@ class RcloneRcClient {
     required String type,
     required Map<String, String> parameters,
     bool obscure = true,
-  }) async {
+  }) => native.withRcd(() async {
     final name = '__probe_${DateTime.now().microsecondsSinceEpoch}';
     try {
       await createRemote(
@@ -199,16 +213,7 @@ class RcloneRcClient {
         await deleteRemote(name);
       } catch (_) {}
     }
-  }
-
-  Future<String> versionLabel() async {
-    final body = await call('core/version');
-    final version = body['version']?.toString();
-    final os = body['os']?.toString();
-    final arch = body['arch']?.toString();
-    if (version == null || version.isEmpty) return '';
-    return [version, os, arch].whereType<String>().where((e) => e.isNotEmpty).join(' · ');
-  }
+  });
 
   Future<List<RemoteEntry>> listPath(String fs) async {
     final split = splitFs(fs);

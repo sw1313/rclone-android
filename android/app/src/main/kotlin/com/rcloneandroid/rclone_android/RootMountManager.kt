@@ -281,6 +281,8 @@ object RootMountManager {
             "--config", q(paths.configFile.absolutePath),
             "--cache-dir", q(paths.vfsCacheDir.absolutePath),
             "--vfs-cache-mode", q(cacheMode),
+            "--poll-interval=0",
+            "--vfs-cache-poll-interval=10m",
             "--log-level", q(logLevel),
             "--umask", q(umask),
             "--dir-perms", q(dirPerms),

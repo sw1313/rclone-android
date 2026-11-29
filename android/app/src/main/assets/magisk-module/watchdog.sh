@@ -4,50 +4,6 @@ MODDIR=${MODDIR:-${0%/*}}
 [ -f "$MODDIR/common.sh" ] || MODDIR=/data/adb/modules/rclone-android
 # shellcheck source=/dev/null
 . "$MODDIR/common.sh"
-rotate_log
-load_paths
-
-LOCK=$MODDIR/lock.d
-
-lock_holder_alive() {
-  old=$(cat "$LOCK/pid" 2>/dev/null)
-  [ -n "$old" ] || return 1
-  [ -d "/proc/$old" ] || return 1
-  cmd=$(tr '\0' ' ' < "/proc/$old/cmdline" 2>/dev/null)
-  case "$cmd" in
-    *watchdog.sh*) return 0 ;;
-  esac
-  return 1
-}
-
-acquire() {
-  n=0
-  while [ $n -lt 40 ]; do
-    if mkdir "$LOCK" 2>/dev/null; then
-      echo $$ > "$LOCK/pid"
-      return 0
-    fi
-    if ! lock_holder_alive; then
-      log "清掉过期锁 pid=$(cat "$LOCK/pid" 2>/dev/null)"
-      rm -rf "$LOCK"
-      continue
-    fi
-    now=$(date +%s 2>/dev/null || echo 0)
-    mt=$(stat -c %Y "$LOCK" 2>/dev/null || echo 0)
-    if [ "$now" -gt 0 ] && [ "$mt" -gt 0 ] && [ $((now - mt)) -gt 120 ]; then
-      log "锁超过 120 秒，强制解开"
-      rm -rf "$LOCK"
-      continue
-    fi
-    n=$((n + 1))
-    sleep 0.25
-  done
-  return 1
-}
-
-release() {
-  rm -rf "$LOCK"
-}
 
 append_unique() {
   # append_unique VAR VALUE  via files in work dir
@@ -115,6 +71,8 @@ do_mount() {
     --config "$cfg" \
     --cache-dir "$vfs" \
     --vfs-cache-mode "$mode" \
+    --poll-interval=0 \
+    --vfs-cache-poll-interval=10m \
     --log-level "$log_level" \
     --umask "$umask" \
     --dir-perms "$dir_perms" \
@@ -143,9 +101,9 @@ do_mount() {
   export PATH=$HELPER:$MODDIR/bin:/system/bin:/system/xbin:$PATH
 
   if command -v setsid >/dev/null 2>&1; then
-    in_init_ns setsid "$@" >> "$logf" 2>&1 </dev/null &
+    in_init_ns setsid "$@" 8>&- 9>&- >> "$logf" 2>&1 </dev/null &
   else
-    in_init_ns "$@" >> "$logf" 2>&1 </dev/null &
+    in_init_ns "$@" 8>&- 9>&- >> "$logf" 2>&1 </dev/null &
   fi
   pid=$!
   echo "$pid" > "$FUSE_ROOT/$id.pid"
@@ -458,25 +416,15 @@ apply_desired() {
 }
 
 tick() {
-  if ! acquire; then
-    log "看门狗锁被占用，本轮跳过"
-    return 0
+  # FD 9 仅在 tick 调用期间打开。等待者在内核中休眠，进程退出时自动解锁。
+  flock -x 9 || { log "无法锁定看门狗状态"; return 1; }
+  if [ "${1:-}" = network ]; then
+    # 核对开始前才释放合并锁。慢挂载期间最多只积一轮待处理事件。
+    flock -u 8 || return 1
   fi
-  trap release EXIT
+  rotate_log
   load_paths
   if ! resolve_config; then
-    if wifi_associated; then
-      WIFI_UP=1
-      CUR_SSID=$(current_ssid)
-    else
-      WIFI_UP=0
-      CUR_SSID=
-    fi
-    CUR_VPN=$(vpn_text)
-    log "状态 WIFI_UP=$WIFI_UP ssid_len=${#CUR_SSID} vpn=${CUR_VPN:-无} cfg=none"
-    log "规则还不可读，本轮跳过（未解锁且没有快照）"
-    release
-    trap - EXIT
     return 0
   fi
   if [ ! -d "/data/user/0/$PKG" ]; then
@@ -484,10 +432,14 @@ tick() {
       log "应用已卸载，停止看门狗并删除模块"
       rm -rf /data/adb/modules/rclone-android
       rm -f /data/adb/service.d/rclone-android.sh
-      release
       exit 0
     fi
   fi
+  if automatic_rules_off "$STATE"; then
+    process_cmds
+    return 0
+  fi
+  WIFI_STATUS=$(cmd wifi status 2>/dev/null)
   if wifi_associated; then
     WIFI_UP=1
     CUR_SSID=$(current_ssid)
@@ -496,8 +448,11 @@ tick() {
     # 没关联时 cmd wifi / iw 可能仍吐出上次名称，不能当成还在那张网上
     CUR_SSID=
   fi
-  CUR_VPN=$(vpn_text)
-  log "状态 WIFI_UP=$WIFI_UP ssid_len=${#CUR_SSID} vpn=${CUR_VPN:-无} cfg=${CONFIG_SRC:-ce}"
+  unset WIFI_STATUS
+  ifaces=$(vpn_ifaces)
+  vpn_record=$(vpn_dump_pkg "$(dumpsys vpn_management 2>/dev/null)" "$ifaces")
+  CUR_VPN=$(vpn_text "$vpn_record" "$ifaces")
+  CUR_VPN_NAMES=$(vpn_names "$vpn_record" "$ifaces")
   fp="$CUR_SSID|$WIFI_UP|$CUR_VPN"
   last=$(cat "$MODDIR/last_net" 2>/dev/null || true)
   detect_events
@@ -526,9 +481,19 @@ tick() {
     [ -n "$vpn_show" ] || vpn_show=无
     log "核对：WiFi=$wifi_show VPN=$vpn_show"
   fi
-  release
-  trap - EXIT
-}
+} 9>>"$MODDIR/watchdog.lock"
+
+network_event() {
+  flock -xn 8 || return 0
+  load_paths
+  if [ -f "$STATE" ]; then
+    automatic_rules_off "$STATE" && return 0
+  elif automatic_rules_off "$SNAPSHOT/state.conf"; then
+    return 0
+  fi
+  sleep 3
+  tick network
+} 8>>"$MODDIR/network.lock"
 
 mounts_pending() {
   [ -s "$MODDIR/work.mount" ] || return 1
@@ -542,8 +507,14 @@ boot_followup() {
   n=0
   while [ $n -lt 180 ]; do
     load_paths
-    if ce_ready || snapshot_ready; then
+    if automatic_rules_off "$STATE"; then
+      return 0
+    elif ce_ready; then
       log "配置已就绪，开机核对"
+      break
+    elif snapshot_ready; then
+      automatic_rules_off "$SNAPSHOT/state.conf" && return 0
+      log "配置快照已就绪，开机核对"
       break
     fi
     n=$((n + 1))
@@ -604,9 +575,9 @@ loop() {
   # toybox inotifyd：/data/misc/net 一写就回调，与 box_for_magisk 相同
   while true; do
     if [ -e /data/misc/net/rt_tables ]; then
-      "$INOTIFYD" "$MODDIR/net.inotify" /data/misc/net /data/misc/net/rt_tables
+      "$INOTIFYD" "$MODDIR/net.inotify" /data/misc/net:cwndym /data/misc/net/rt_tables:cw
     elif [ -e /data/misc/net ]; then
-      "$INOTIFYD" "$MODDIR/net.inotify" /data/misc/net
+      "$INOTIFYD" "$MODDIR/net.inotify" /data/misc/net:cwndym
     else
       log "没有 /data/misc/net，等系统就绪"
       sleep 2
@@ -620,6 +591,7 @@ loop() {
 case "${1:-tick}" in
   loop) loop ;;
   tick) tick ;;
+  network_event) network_event ;;
   boot_followup) boot_followup ;;
   mount) echo "mount $2" >> "$CMD_FILE"; tick ;;
   unmount) echo "unmount $2" >> "$CMD_FILE"; tick ;;

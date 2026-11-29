@@ -6,9 +6,9 @@
 
 ## 安装
 
-到 [Releases](https://github.com/sw1313/rclone-android/releases/latest) 下载 APK。当前版本 **v1.0.13**，提供 ARM64 包，以及包含 arm64 / armeabi-v7a / x86_64 的通用包。
+到 [Releases](https://github.com/sw1313/rclone-android/releases/latest) 下载 APK。提供 ARM64 包和包含 arm64-v8a / armeabi-v7a / x86_64 的通用包。
 
-v1.0.13 构建签名与旧版不同。如果系统提示签名不一致，需先导出 `rclone.conf` 并备份挂载配置、自动规则，再卸载旧版后安装；请勿直接卸载而丢失配置。同签名版本之间可直接覆盖安装。
+签名一致时可覆盖安装。如果系统提示签名不一致，请先导出 `rclone.conf` 并备份挂载配置和自动规则，再卸载旧版后安装。
 
 需要：
 
@@ -33,13 +33,14 @@ v1.0.13 构建签名与旧版不同。如果系统提示签名不一致，需先
   - 看门狗对每个盘只算一个结果：有挂载条件成立就挂，否则卸。卸载规则不再和挂载规则互撕，也不会因为「有个 VPN」就保盘
 - 开机自启 / 看门狗：有 Root 时写入 Magisk 模块「rclone 挂载看门狗」。挂载和卸载由模块进程完成，不依赖 App 保活。可在 Magisk 模块列表里删除；卸载本应用后模块也会自行消失
 - 系统返回不会退出应用：文件页先回上级，其他页先回挂载页，首页退到后台
-- 网断了也可以进应用，用懒卸载关掉挂载，避免卡死；主挂载消失后也会清理残留绑定，并检查卸载结果
-- 无 Root 时使用内置文件管理器；只有传输文件时才用通知栏进度条保活，平时不常驻后台
+- 断网时可以用懒卸载关掉挂载。主挂载消失后也会清理残留绑定，并检查卸载结果。
+- 无 Root 时可使用内置文件管理器。App 退到后台且没有文件操作时，15 秒后停止文件管理服务。传输完成前保留通知和服务，独立的 FUSE 挂载继续可用。
+- 新挂载默认关闭云端变更轮询，每 10 分钟清理一次 VFS 缓存。其他客户端修改的云端文件在目录缓存过期、再次访问时刷新。可在挂载的额外参数中覆盖这两个间隔。
 
 ## 从源码构建
 
-1. 安装 [Flutter](https://flutter.dev)（3.12+）和 Android SDK。
-2. 下载官方 Android 二进制到 `jniLibs`（Android 10+ 不能执行应用数据目录里的文件）：
+1. 安装项目所需的 Flutter、Android SDK、Android NDK r28c（28.2.13676358）、Git 和 Go（本次构建使用 1.26.11）。
+2. 在 Windows 上运行下面的脚本。它从固定提交编译 rclone 和 fusermount，逐一检查 ELF 加载段对齐后放入 `jniLibs`。APK 安装时会解压这两个可执行文件。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\fetch_binaries.ps1
@@ -52,7 +53,7 @@ flutter pub get
 flutter run
 ```
 
-rclone 与 fusermount 体积较大，默认不进 Git。构建前必须先跑下载脚本。
+rclone 与 fusermount 的构建产物不进 Git。首次构建或更换原生依赖后需重新运行脚本。
 
 ## Root 与 Magisk
 
@@ -68,6 +69,7 @@ rclone 与 fusermount 体积较大，默认不进 Git。构建前必须先跑下
 
 - App 在时：用系统 `NetworkCallback` 收 WiFi / VPN 变化，再通知模块执行
 - App 被冻或被杀时：模块用 `inotifyd` 监听 `/data/misc/net`（路由表变化），例如开关 WiFi、用磁贴打开 Tailscale
+- 两种网络事件共用 3 秒合并窗口，核对时读取最新网络状态。
 - 规则和 `rclone.conf` 会同步一份到模块目录（设备加密分区，解锁前也能读）。开机同时读清 WiFi 和 VPN 再按规则核对：指定 WiFi 已连接就挂载；未连接该 WiFi 且指定 VPN（如 Tailscale）已连接时也会挂载；WiFi 与 VPN 都明确未连接就结束。只有某一边还在起来，或该挂还没挂上，才会再试一小会儿，之后交给网络变化监听
 - 规则按当前状态执行：指定 WiFi 还连着但挂载进程没了，会补挂；指定 WiFi 已断开且当前 VPN 对不上挂载规则，会卸掉
 - 本应用不再常驻前台服务。通知栏常驻显示已挂载或尚未挂载；文件传输才短暂拉起 `dataSync` 进度通知，传完即停
@@ -97,7 +99,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 本仓库**不是** rclone 官方项目。rclone 本身是 MIT 许可证，由 Nick Craig-Wood 与贡献者开发：<https://github.com/rclone/rclone>。
 
-随 APK 分发的 `librclone.so` 来自 rclone 的 Android 构建，仍适用 rclone 的 MIT 许可证。`libfusermount.so` 来自社区 Magisk 模块中的静态 fusermount，其上游 FUSE/libfuse 多为 GPL-2.0。详见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+随 APK 分发的 `librclone.so` 与 `libfusermount.so` 分别从 rclone 和 libfuse 源码构建。版本、源码和许可证见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 免责声明
 

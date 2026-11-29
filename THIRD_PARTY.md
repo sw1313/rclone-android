@@ -8,18 +8,17 @@
 - 网站：<https://rclone.org/>
 - 版权：Copyright (C) 2012 Nick Craig-Wood <http://www.craig-wood.com/nick/>
 - 许可证：[MIT](https://github.com/rclone/rclone/blob/master/COPYING)
-- 本应用用法：将官方 **Android 21** 构建（当前脚本使用 v1.75.0）作为 `librclone.so` 打入 APK，运行 `rclone rcd` 与 `rclone mount`
-- 下载来源：<https://beta.rclone.org/v1.75.0/testbuilds/>
+- 本应用从 [rclone v1.75.0 源码](https://github.com/rclone/rclone/tree/9ee9d0a0cafd5e5fe3b271d2280b090ab6e64048) 编译 Android 可执行文件，以 `librclone.so` 打入 APK，运行 `rclone rcd` 与 `rclone mount`。
 
 MIT 允许再分发二进制。本仓库未修改 rclone 源码；完整源码请到 rclone 仓库获取。
 
 ## fusermount（libfusermount.so）
 
-- 二进制取自：[rclone-mount-magisk](https://github.com/AvinashReddy3108/rclone-mount-magisk) 的 `common/binary/`（该模块本身也声明基于 piyushgarg 的 rclone-mount，并致谢 Termux 等构建者）
-- 功能上游：FUSE / [libfuse](https://github.com/libfuse/libfuse)（通常为 **GPL-2.0**）
+- 构建源码：[libfuse 2.9.9](https://github.com/libfuse/libfuse/tree/d04687923194d906fe5ad82dcd546c9807bf15b6)，使用 `util/fusermount.c` 与 `lib/mount_util.c`。
+- 许可证见上游 [COPYING](https://github.com/libfuse/libfuse/blob/fuse-2.9.9/COPYING) 和 [COPYING.LIB](https://github.com/libfuse/libfuse/blob/fuse-2.9.9/COPYING.LIB)。
 - 本应用用法：复制为 `fusermount` / `fusermount3` 供 `rclone mount` 调用
 
-对应源码请参见 libfuse 与上述 Magisk 模块仓库。若你再分发本 APK，你也在再分发该 GPL 二进制，需遵守其许可证（提供源码获取方式）。
+两项原生程序的构建参数均在 [构建脚本](scripts/fetch_binaries.ps1) 中。
 
 ## libsu
 

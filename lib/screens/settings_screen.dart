@@ -5,29 +5,6 @@ import '../providers/app_providers.dart';
 import 'logs_screen.dart';
 import 'wifi_rules_screen.dart';
 
-class _RcloneVersionTile extends ConsumerWidget {
-  const _RcloneVersionTile({required this.fallback});
-
-  final String fallback;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final client = ref.watch(rcClientProvider);
-    return FutureBuilder<String>(
-      future: client?.versionLabel(),
-      builder: (context, snapshot) {
-        final text = snapshot.data?.isNotEmpty == true
-            ? snapshot.data!
-            : (fallback.isNotEmpty ? fallback : (snapshot.hasError ? '服务已启动，版本待刷新' : '读取中…'));
-        return ListTile(
-          title: const Text('rclone 版本'),
-          subtitle: Text(text),
-        );
-      },
-    );
-  }
-}
-
 Future<void> _openSetting(
   BuildContext context,
   WidgetRef ref,
@@ -181,7 +158,10 @@ class SettingsScreen extends ConsumerWidget {
             onTap: () => _openSetting(context, ref, native.openAppSettings),
           ),
           const Divider(),
-          _RcloneVersionTile(fallback: status.rcloneVersion),
+          ListTile(
+            title: const Text('rclone 版本'),
+            subtitle: Text(status.rcloneVersion.isEmpty ? '不可用' : status.rcloneVersion),
+          ),
           ListTile(
             title: const Text('ABI / 配置路径'),
             subtitle: Text('${status.abi}\n${status.configPath}'),

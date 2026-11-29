@@ -56,32 +56,47 @@ ce_ready() {
   load_paths
   [ -f "$STATE" ] || return 1
   [ -f "$FILES/rclone.conf" ] || return 1
-  ls "$EXPORT/rules"/*.conf >/dev/null 2>&1 || return 1
+  grep -qx 'active_rules=0' "$STATE" || ls "$EXPORT/rules"/*.conf >/dev/null 2>&1
 }
 
 snapshot_ready() {
   [ -f "$SNAPSHOT/state.conf" ] || return 1
   [ -f "$SNAPSHOT/rclone.conf" ] || return 1
-  ls "$SNAPSHOT/rules"/*.conf >/dev/null 2>&1 || return 1
+  grep -qx 'active_rules=0' "$SNAPSHOT/state.conf" || ls "$SNAPSHOT/rules"/*.conf >/dev/null 2>&1
 }
 
-sync_snapshot() {
+automatic_rules_off() {
+  grep -Eq '^(active_rules|wifi_monitor|prefer_real_mount)=0$' "$1" 2>/dev/null
+}
+
+copy_snapshot_file() {
+  cmp -s "$1" "$2" && return 0
+  cp "$1" "$2.tmp.$$" && chmod 600 "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
+}
+
+sync_snapshot() (
+  umask 077
   [ -f "$STATE" ] || return 1
   [ -f "$FILES/rclone.conf" ] || return 1
-  ls "$EXPORT/rules"/*.conf >/dev/null 2>&1 || return 1
-  mkdir -p "$SNAPSHOT/rules" "$SNAPSHOT/profiles"
-  cp -f "$STATE" "$SNAPSHOT/state.conf" 2>/dev/null || return 1
-  cp -f "$FILES/rclone.conf" "$SNAPSHOT/rclone.conf" 2>/dev/null || return 1
-  rm -f "$SNAPSHOT/rules/"*.conf "$SNAPSHOT/profiles/"*.conf 2>/dev/null
-  cp -f "$EXPORT/rules/"*.conf "$SNAPSHOT/rules/" 2>/dev/null || true
-  cp -f "$EXPORT/profiles/"*.conf "$SNAPSHOT/profiles/" 2>/dev/null || true
+  [ -d "$EXPORT/rules" ] && [ -d "$EXPORT/profiles" ] || return 1
+  mkdir -p "$SNAPSHOT/rules" "$SNAPSHOT/profiles" || return 1
+  copy_snapshot_file "$FILES/rclone.conf" "$SNAPSHOT/rclone.conf" || return 1
+  for group in rules profiles; do
+    for src in "$EXPORT/$group/"*.conf; do
+      [ -f "$src" ] || continue
+      copy_snapshot_file "$src" "$SNAPSHOT/$group/${src##*/}" || return 1
+    done
+    for dest in "$SNAPSHOT/$group/"*.conf; do
+      [ -f "$dest" ] && [ ! -f "$EXPORT/$group/${dest##*/}" ] && rm -f "$dest"
+    done
+  done
   if [ -f "$EXPORT/vpn_aliases" ]; then
-    cp -f "$EXPORT/vpn_aliases" "$SNAPSHOT/vpn_aliases" 2>/dev/null || true
+    copy_snapshot_file "$EXPORT/vpn_aliases" "$SNAPSHOT/vpn_aliases" || return 1
+  elif [ -f "$SNAPSHOT/vpn_aliases" ]; then
+    rm -f "$SNAPSHOT/vpn_aliases"
   fi
-  chmod 700 "$SNAPSHOT" "$SNAPSHOT/rules" "$SNAPSHOT/profiles" 2>/dev/null || true
-  chmod 600 "$SNAPSHOT/rclone.conf" "$SNAPSHOT/state.conf" 2>/dev/null || true
-  chmod 600 "$SNAPSHOT/rules/"*.conf "$SNAPSHOT/profiles/"*.conf 2>/dev/null || true
-}
+  copy_snapshot_file "$STATE" "$SNAPSHOT/state.conf"
+)
 
 # 解锁前用 /data/adb 里的快照；解锁后改回应用目录并刷新快照。
 resolve_config() {
@@ -133,7 +148,11 @@ mount_rclone_conf() {
 }
 
 wifi_cmd_status() {
-  cmd wifi status 2>/dev/null
+  if [ "${WIFI_STATUS+x}" = x ]; then
+    printf '%s\n' "$WIFI_STATUS"
+  else
+    cmd wifi status 2>/dev/null
+  fi
 }
 
 # AOSP：只有这一行表示 supplicant 已 COMPLETED，比 iw/MLO 稳
@@ -222,12 +241,12 @@ is_generic_vpn_iface() {
 }
 
 vpn_dump_pkg() {
-  dump=$(dumpsys vpn_management 2>/dev/null) || return 0
+  dump=$1
   [ -n "$dump" ] || return 0
   type=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*Active vpn type: //p' | head -n 1)
   pkg=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*Active package name: //p' | head -n 1)
   [ -n "$pkg" ] || pkg=$(printf '%s\n' "$dump" | sed -n 's/^[[:space:]]*[0-9][0-9]*: //p' | head -n 1)
-  iface=$(vpn_ifaces | head -n 1)
+  iface=$(printf '%s\n' "$2" | head -n 1)
   # type -1 = 当前没走 VpnService；有 tun 时仍用已登记的包名区分是谁建的
   if [ -z "$iface" ]; then
     case "$type" in
@@ -245,7 +264,7 @@ vpn_link_state() {
     printf '%s' starting
     return 0
   fi
-  rec=$(vpn_dump_pkg)
+  rec=$(vpn_dump_pkg "$dump" "$(vpn_ifaces)")
   if [ -z "$rec" ]; then
     printf '%s' down
     return 0
@@ -274,7 +293,7 @@ vpn_alias_names() {
 }
 
 vpn_names() {
-  rec=$(vpn_dump_pkg)
+  rec=$1
   if [ -n "$rec" ]; then
     pkg=$(printf '%s' "$rec" | cut -f1)
     iface=$(printf '%s' "$rec" | cut -f2)
@@ -286,11 +305,11 @@ vpn_names() {
     [ -n "$iface" ] && printf '%s\n' "$iface"
     return 0
   fi
-  vpn_ifaces
+  printf '%s\n' "$2"
 }
 
 vpn_text() {
-  rec=$(vpn_dump_pkg)
+  rec=$1
   pkg=$(printf '%s' "$rec" | cut -f1)
   iface=$(printf '%s' "$rec" | cut -f2)
   if [ -n "$pkg" ]; then
@@ -298,7 +317,7 @@ vpn_text() {
   elif [ -n "$iface" ]; then
     printf '%s' "$iface"
   else
-    vpn_ifaces | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+    printf '%s' "$2" | tr '\n' ' '
   fi
 }
 
@@ -405,7 +424,7 @@ vpn_clause() {
   trigger=$(lower "$1")
   target=$2
   matched=0
-  if [ -z "$(vpn_names)" ]; then
+  if [ -z "$CUR_VPN_NAMES" ]; then
     matched=0
   else
     t=$(lower "$target")
@@ -421,7 +440,7 @@ vpn_clause() {
           break
         fi
       done <<EOF
-$(vpn_names)
+$CUR_VPN_NAMES
 EOF
     fi
   fi
@@ -595,11 +614,18 @@ escape_cgroup() {
   fi
 }
 
-same_file() {
-  [ -f "$1" ] && [ -f "$2" ] || return 1
-  s1=$(stat -c %s "$1" 2>/dev/null || wc -c < "$1")
-  s2=$(stat -c %s "$2" 2>/dev/null || wc -c < "$2")
-  [ "$s1" = "$s2" ]
+install_binary() {
+  src=$1
+  dest=$2
+  [ -f "$src" ] || return 1
+  # 换 APK 时安装路径会变化，同尺寸的新 ELF 也需要替换。
+  identity=$(stat -c '%i:%s:%Y' "$src") || return 1
+  identity="$src:$identity"
+  if [ -x "$dest" ] && [ -f "$dest.source" ] && [ "$(cat "$dest.source")" = "$identity" ]; then
+    return 0
+  fi
+  cp "$src" "$dest.tmp.$$" && chmod 755 "$dest.tmp.$$" && mv -f "$dest.tmp.$$" "$dest" || return 1
+  printf '%s\n' "$identity" > "$dest.source"
 }
 
 prepare_bins() {
@@ -608,20 +634,12 @@ prepare_bins() {
   fuse=$(kv "$STATE" fusermount_bin)
   mkdir -p "$MODDIR/bin" "$HELPER" "$FUSE_ROOT/bin"
   if [ -n "$rclone" ] && [ -f "$rclone" ]; then
-    if ! same_file "$rclone" "$MODDIR/bin/rclone"; then
-      cp -f "$rclone" "$MODDIR/bin/rclone" 2>/dev/null || true
-    fi
-    chmod 755 "$MODDIR/bin/rclone" 2>/dev/null || true
+    install_binary "$rclone" "$MODDIR/bin/rclone" || { RCLONE=; return 1; }
   fi
   if [ -n "$fuse" ] && [ -f "$fuse" ]; then
-    if ! same_file "$fuse" "$MODDIR/bin/fusermount"; then
-      cp -f "$fuse" "$MODDIR/bin/fusermount" 2>/dev/null || true
-    fi
-    if ! same_file "$fuse" "$HELPER/fusermount"; then
-      cp -f "$fuse" "$HELPER/fusermount" 2>/dev/null || true
-      cp -f "$fuse" "$HELPER/fusermount3" 2>/dev/null || true
-    fi
-    chmod 755 "$MODDIR/bin/fusermount" "$HELPER/fusermount" "$HELPER/fusermount3" 2>/dev/null || true
+    for target in "$MODDIR/bin/fusermount" "$HELPER/fusermount" "$HELPER/fusermount3"; do
+      install_binary "$fuse" "$target" || { RCLONE=; return 1; }
+    done
   fi
   if [ -x "$MODDIR/bin/rclone" ]; then
     RCLONE=$MODDIR/bin/rclone

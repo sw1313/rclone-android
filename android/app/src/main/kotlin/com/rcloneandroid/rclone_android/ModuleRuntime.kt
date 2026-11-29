@@ -11,6 +11,7 @@ import java.io.File
 object ModuleRuntime {
     const val MOD_DIR = "/data/adb/modules/rclone-android"
 
+    @Synchronized
     fun export(context: Context = RcloneApp.instance) {
         try {
             exportInternal(context)
@@ -19,11 +20,9 @@ object ModuleRuntime {
         }
     }
 
-    fun poke(reason: String) {
-        if (!BootHook.isInstalled()) return
-        RootShell.exec(
-            "echo reconcile >> $MOD_DIR/cmd && sh $MOD_DIR/watchdog.sh tick >/dev/null 2>&1 &",
-        )
+    fun poke(networkEvent: Boolean = false) {
+        val mode = if (networkEvent) "network_event" else "tick"
+        RootShell.exec("sh $MOD_DIR/watchdog.sh $mode </dev/null >/dev/null 2>&1 &", log = false)
     }
 
     fun command(line: String) {
@@ -82,7 +81,6 @@ object ModuleRuntime {
         line(state, "wifi_monitor", yn(settings.optBoolean("wifiMonitorEnabled", true)))
         line(state, "prefer_real_mount", yn(settings.optBoolean("preferRealMount", true)))
         line(state, "start_on_boot", yn(BootStarter.isStartOnBoot(context)))
-        File(exportDir, "state.conf").writeText(state.toString())
         writeVpnAliases(exportDir, context)
 
         val mounts = readArray(paths.mountsFile)
@@ -120,6 +118,7 @@ object ModuleRuntime {
         }
 
         val rules = readArray(paths.wifiRulesFile)
+        var hasActiveRules = false
         for (i in 0 until rules.length()) {
             val rule = rules.getJSONObject(i)
             val id = rule.optString("id").ifBlank { "rule-$i" }
@@ -131,6 +130,7 @@ object ModuleRuntime {
                     if (v.isNotBlank()) add(v)
                 }
             }.joinToString(",")
+            if (joined.isNotEmpty() && rule.optBoolean("enabled", true)) hasActiveRules = true
             val vpnName = rule.optString("vpnName").ifBlank {
                 if (kind.equals("vpn", true)) rule.optString("ssid") else ""
             }
@@ -150,24 +150,26 @@ object ModuleRuntime {
             line(text, "profiles", joined)
             File(ruleDir, "$id.conf").writeText(text.toString())
         }
+        line(state, "active_rules", yn(hasActiveRules))
+        android.util.AtomicFile(File(exportDir, "state.conf")).let { file ->
+            val out = file.startWrite()
+            try {
+                out.write(state.toString().toByteArray(Charsets.UTF_8))
+                file.finishWrite(out)
+            } catch (e: Exception) {
+                file.failWrite(out)
+                throw e
+            }
+        }
         snapshotToModule(paths)
     }
 
     private fun snapshotToModule(paths: AppPaths) {
         if (!RootShell.isAvailable() || !BootHook.isInstalled()) return
         val src = RootShell.shQuote(paths.filesDir.absolutePath)
-        val dest = "$MOD_DIR/export"
         RootShell.exec(
-            "mkdir -p $dest/rules $dest/profiles && " +
-                "cp -f $src/module/state.conf $dest/state.conf && " +
-                "cp -f $src/rclone.conf $dest/rclone.conf && " +
-                "rm -f $dest/rules/*.conf $dest/profiles/*.conf && " +
-                "cp -f $src/module/rules/*.conf $dest/rules/ && " +
-                "cp -f $src/module/profiles/*.conf $dest/profiles/ && " +
-                "if [ -f $src/module/vpn_aliases ]; then cp -f $src/module/vpn_aliases $dest/vpn_aliases; fi && " +
-                "chmod 700 $dest $dest/rules $dest/profiles && " +
-                "chmod 600 $dest/rclone.conf $dest/state.conf && " +
-                "chmod 600 $dest/rules/*.conf $dest/profiles/*.conf 2>/dev/null || true",
+            "(MODDIR=$MOD_DIR; . $MOD_DIR/common.sh && FILES=$src && EXPORT=$src/module && " +
+                "STATE=$src/module/state.conf && sync_snapshot)",
             log = false,
         )
     }

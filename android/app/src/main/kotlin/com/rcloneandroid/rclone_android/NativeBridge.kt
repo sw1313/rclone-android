@@ -59,6 +59,14 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
                 MountNotifier.refresh(activity)
                 started
             }
+            "acquireRcd" -> {
+                RcloneDaemon.acquire(activity)
+                true
+            }
+            "releaseRcd" -> {
+                RcloneDaemon.release()
+                true
+            }
             "beginTransfer" -> {
                 val id = call.argument<String>("id") ?: throw IllegalArgumentException("缺少 id")
                 RcloneService.begin(
@@ -142,7 +150,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
                     "mounts.json", "wifi_rules.json" -> {
                         ModuleRuntime.export(activity)
                         if (BootHook.isInstalled()) {
-                            ModuleRuntime.poke("写入 $name")
+                            ModuleRuntime.poke()
                         }
                     }
                 }
@@ -150,11 +158,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
             }
             "readConfig" -> if (paths.configFile.exists()) paths.configFile.readText() else ""
             "writeConfig" -> {
-                paths.configFile.writeText(call.argument<String>("content") ?: "")
-                if (RcloneDaemon.isRunning()) {
-                    RcloneDaemon.stop()
-                    RcloneDaemon.start(activity)
-                }
+                RcloneDaemon.replaceConfig(activity, call.argument<String>("content") ?: "")
                 true
             }
             "defaultDownloadDir" -> {
@@ -170,6 +174,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
         paths.ensureDirs()
         val wifi = WifiMonitor.get(activity).diagnose()
         val daemon = RcloneDaemon.status()
+        val mounted = RootMountManager.listRecords()
         return hashMapOf<String, Any?>(
             "rootAvailable" to RootShell.isAvailable(),
             "binariesReady" to paths.rcloneBin.exists(),
@@ -184,8 +189,8 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
             "locationEnabled" to (wifi["locationEnabled"] == true),
             "nearbyWifiGranted" to (wifi["nearbyWifiGranted"] == true),
             "wifiHint" to (wifi["wifiHint"]?.toString() ?: ""),
-            "mountedIds" to RootMountManager.listIds(),
-            "mounted" to RootMountManager.listRecords(),
+            "mountedIds" to mounted.mapNotNull { it["id"] },
+            "mounted" to mounted,
             "serviceRunning" to RcloneService.isRunning(),
             "hasAllFiles" to SettingsIntents.hasAllFiles(),
             "notificationsEnabled" to SettingsIntents.notificationsEnabled(activity),
@@ -217,6 +222,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
     }
 
     private fun rcloneVersion(paths: AppPaths): String {
+        cachedRcloneVersion?.let { return it }
         if (!paths.rcloneBin.exists()) return ""
         return try {
             val proc = ProcessBuilder(paths.rcloneBin.absolutePath, "version")
@@ -226,6 +232,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
             proc.waitFor()
             val line = text.lineSequence().firstOrNull().orEmpty().trim()
             if (line.startsWith("rclone", ignoreCase = true) || line.startsWith("v")) {
+                cachedRcloneVersion = line
                 line
             } else {
                 ""
@@ -236,6 +243,7 @@ class NativeBridge(private val activity: Activity) : MethodChannel.MethodCallHan
     }
 
     companion object {
+        @Volatile private var cachedRcloneVersion: String? = null
         const val METHOD = "com.rcloneandroid.rclone_android/native"
         const val EVENT = "com.rcloneandroid.rclone_android/events"
     }

@@ -1,24 +1,15 @@
 #!/system/bin/sh
 # inotifyd 回调：网络路由变化时唤醒看门狗。
 # 用法与 box_for_magisk 相同：inotifyd 本脚本 /data/misc/net
-# $1=事件字母（w 写入 / c 创建 / d 删除 / n 未挂载等）
+# toybox 可在同一条通知中返回多个事件字母。
 events=$1
 case "$events" in
-  w|c|d|n|y) ;;
+  *[cwndym]*) ;;
   *) exit 0 ;;
 esac
 
-MODDIR=/data/adb/modules/rclone-android
+MODDIR=${0%/*}
 [ -f "$MODDIR/watchdog.sh" ] || exit 0
 
-# 一次连/断网会连写路由表。box_for_magisk 用 3 秒稳定窗，再决定 start 或 stop
-stamp=$MODDIR/inotify.followup
-if [ -f "$stamp" ]; then
-  exit 0
-fi
-echo $$ > "$stamp"
-(
-  sleep 3
-  rm -f "$stamp"
-  sh "$MODDIR/watchdog.sh" tick >/dev/null 2>&1
-) &
+# 与 App 的 NetworkCallback 共用模块的合并窗口。
+sh "$MODDIR/watchdog.sh" network_event </dev/null >/dev/null 2>&1 &

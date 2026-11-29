@@ -1,22 +1,25 @@
 #!/system/bin/sh
-# Magisk late_start：看门狗负责挂载；可选再拉 App 前台服务做通知。
+# Magisk late_start：看门狗负责挂载，状态变化时通知 App。
 PKG=com.rcloneandroid.rclone_android
-SVC=$PKG/.RcloneService
 MODDIR=${0%/*}
 # shellcheck source=/dev/null
 . "$MODDIR/common.sh"
 SETTINGS=/data/user/0/$PKG/files/settings.json
 BOOTPREF=/data/user_de/0/$PKG/files/boot_prefs.json
 
+watchdog_running() {
+  old=$(cat "$MODDIR/watchdog.pid" 2>/dev/null) || return 1
+  case "$old" in ''|*[!0-9]*) return 1 ;; esac
+  {
+    IFS= read -r -d '' interpreter && IFS= read -r -d '' script && IFS= read -r -d '' mode
+  } 2>/dev/null < "/proc/$old/cmdline" || return 1
+  [ "$script" = "$MODDIR/watchdog.sh" ] && [ "$mode" = loop ]
+}
+
 start_watchdog() {
-  if [ -f "$MODDIR/watchdog.pid" ]; then
-    old=$(cat "$MODDIR/watchdog.pid" 2>/dev/null)
-    if [ -n "$old" ] && [ -d "/proc/$old" ]; then
-      cmd=$(tr '\0' ' ' < "/proc/$old/cmdline" 2>/dev/null)
-      case "$cmd" in
-        *watchdog.sh*) return 0 ;;
-      esac
-    fi
+  if watchdog_running; then
+    sh "$MODDIR/watchdog.sh" tick >/dev/null 2>&1 &
+    return 0
   fi
   if command -v setsid >/dev/null 2>&1; then
     setsid sh "$MODDIR/watchdog.sh" loop </dev/null >/dev/null 2>&1 &
@@ -32,8 +35,15 @@ restart_watchdog_if_script_changed() {
     start_watchdog
     return 0
   fi
-  if [ -f "$MODDIR/watchdog.pid" ]; then
-    kill -9 "$(cat "$MODDIR/watchdog.pid")" 2>/dev/null || true
+  if watchdog_running; then
+    # 升级 v11 时也收掉旧锁检查遗留的 tr，避免它成为独立的高负载进程。
+    for child in $(cat "/proc/$old/task/$old/children" 2>/dev/null); do
+      [ "$(cat "/proc/$child/comm" 2>/dev/null)" = tr ] || continue
+      case "$(readlink "/proc/$child/fd/0" 2>/dev/null)" in
+        /proc/[0-9]*/cmdline) kill -TERM "$child" 2>/dev/null ;;
+      esac
+    done
+    kill -TERM "$old" 2>/dev/null || true
   fi
   pkill -f 'inotifyd /data/adb/modules/rclone-android/net.inotify' 2>/dev/null || true
   # 只杀 loop，不要误杀正在执行的 tick（同脚本名）
@@ -42,13 +52,8 @@ restart_watchdog_if_script_changed() {
   start_watchdog
 }
 
-kick() {
-  restart_watchdog_if_script_changed
-  sh "$MODDIR/watchdog.sh" tick >/dev/null 2>&1 &
-}
-
 if [ "$1" = "--now" ]; then
-  kick
+  restart_watchdog_if_script_changed
   exit 0
 fi
 
@@ -108,6 +113,4 @@ while [ $n -lt 180 ]; do
   sleep 2
 done
 
-kick
-sleep 8
-am start-foreground-service -n "$SVC" >/dev/null 2>&1 || true
+restart_watchdog_if_script_changed

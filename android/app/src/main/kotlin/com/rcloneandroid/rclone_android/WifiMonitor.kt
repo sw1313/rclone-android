@@ -74,9 +74,11 @@ class WifiMonitor private constructor(context: Context) {
     }
 
     fun start() {
+        if (wifiRegistered && vpnRegistered) return
         lastSsid = currentSsid()
         lastWifiUp = lastSsid != null || hasWifiTransport()
-        lastVpns = currentVpns().map { it.fingerprint }.toSet()
+        val vpns = currentVpns()
+        lastVpns = vpns.map { it.fingerprint }.toSet()
         if (!wifiRegistered) {
             cm.registerNetworkCallback(wifiRequest(), wifiCallback)
             wifiRegistered = true
@@ -85,10 +87,10 @@ class WifiMonitor private constructor(context: Context) {
             cm.registerNetworkCallback(vpnRequest(), vpnCallback)
             vpnRegistered = true
         }
-        val vpnText = currentVpns().joinToString("、") { it.preferred }.ifBlank { "无" }
+        val vpnText = vpns.joinToString("、") { it.preferred }.ifBlank { "无" }
         EventHub.log(
             "info",
-            "网络监听已启动，WiFi=${lastSsid ?: "无"} VPN=$vpnText ${diagnose()["wifiHint"]}",
+            "网络监听已启动，WiFi=${lastSsid ?: if (lastWifiUp) "已连接" else "无"} VPN=$vpnText",
         )
     }
 
@@ -442,9 +444,9 @@ object WifiRuleEngine {
         if (!settings.optBoolean("wifiMonitorEnabled", true)) return
         if (!paths.wifiRulesFile.exists() || !paths.mountsFile.exists()) return
         if (BootHook.isInstalled()) {
-            ModuleRuntime.export(context)
-            ModuleRuntime.poke(reason)
-            ModuleRuntime.syncUi()
+            // 配置写入和模块安装时已导出。网络回调只需让模块核对现状。
+            if (event == null) ModuleRuntime.export(context)
+            ModuleRuntime.poke(networkEvent = event != null)
             return
         }
         val monitor = WifiMonitor.get(context)
