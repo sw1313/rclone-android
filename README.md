@@ -55,6 +55,17 @@ flutter run
 
 rclone 与 fusermount 的构建产物不进 Git。首次构建或更换原生依赖后需重新运行脚本。
 
+先用 `flutter build apk --release` 构建并保存通用包。在 PowerShell 中构建同版本号的 ARM64 包：
+
+```powershell
+Push-Location android
+try {
+    .\gradlew.bat :app:assembleRelease '-Ptarget-platform=android-arm64' '-Pdisable-abi-filtering=true' '-PrcloneArm64Only=true'
+} finally {
+    Pop-Location
+}
+```
+
 ## Root 与 Magisk
 
 真实挂载需要同时满足：

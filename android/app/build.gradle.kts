@@ -21,6 +21,10 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        if (providers.gradleProperty("rcloneArm64Only").orNull == "true") {
+            // Build a single-ABI APK without Flutter's split versionCode offset.
+            ndk.abiFilters.add("arm64-v8a")
+        }
     }
 
     packaging {
